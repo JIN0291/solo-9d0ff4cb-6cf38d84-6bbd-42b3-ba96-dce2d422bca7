@@ -19,13 +19,18 @@ from flask import (
 from .db import connect, init_schema, reset_to_seed, seed_if_empty
 from .services import (
     UseCaseError,
+    advance_clock,
+    apply_due_restarts,
     build_snapshot,
     create_conflict_rs,
     discard_plan,
     execute_plan,
+    exit_container,
     generate_plan,
     handover,
     remove_drill_rs,
+    report_probe_success,
+    set_clock,
     set_desired,
 )
 
@@ -64,7 +69,10 @@ def create_app(db_path: str | Path | None = None) -> Flask:
 
     @app.get("/")
     def index():
-        snapshot = build_snapshot(get_db())
+        db = get_db()
+        # 打开页面时先落地已到期的重启（例如用 API 推了时钟但没触发过）。
+        apply_due_restarts(db)
+        snapshot = build_snapshot(db)
         return render_template("index.html", s=snapshot)
 
     def redirect_back(anchor: str = "top"):
@@ -156,6 +164,58 @@ def create_app(db_path: str | Path | None = None) -> Flask:
         _flash("已重置为初始样例：2 个 ReplicaSet、5 个 Pod、1 个 Service。", "ok")
         return redirect_back("top")
 
+    @app.post("/drill/clock/advance")
+    def web_clock_advance():
+        try:
+            result = advance_clock(get_db(), request.form.get("seconds", ""))
+        except UseCaseError as exc:
+            _flash(exc.message, "error")
+        else:
+            _flash_clock_result(result)
+        return redirect_back("pod-lifecycle")
+
+    @app.post("/drill/clock/set")
+    def web_clock_set():
+        try:
+            result = set_clock(get_db(), request.form.get("now", ""))
+        except UseCaseError as exc:
+            _flash(exc.message, "error")
+        else:
+            _flash_clock_result(result)
+        return redirect_back("pod-lifecycle")
+
+    @app.post("/drill/pods/<pod_uid>/exit")
+    def web_pod_exit(pod_uid: str):
+        try:
+            result = exit_container(get_db(), pod_uid)
+        except UseCaseError as exc:
+            _flash(exc.message, "error")
+        else:
+            _flash(
+                f"容器已退出：{result['pod_name']} 立即移出 Service 就绪名单；"
+                f"等待 {result['wait_seconds']}s 后重启"
+                f"（计划重启时刻 {result['restart_at']:g}s，UID 不变）。"
+                + (" 已稳定运行满 10 分钟，本次等待重新从 10s 起算。" if result["reset"] else ""),
+                "ok",
+            )
+        return redirect_back("pod-lifecycle")
+
+    @app.post("/drill/pods/<pod_uid>/probe")
+    def web_pod_probe(pod_uid: str):
+        try:
+            result = report_probe_success(
+                get_db(), pod_uid, request.form.get("startup_id")
+            )
+        except UseCaseError as exc:
+            _flash(exc.message, "error")
+        else:
+            _flash(
+                f"已为 {result['pod_name']} 第 {result['startup_id']} 次启动上报就绪探针成功；"
+                "现在重新接流量。",
+                "ok",
+            )
+        return redirect_back("pod-lifecycle")
+
     # ------------------------------------------------------------------
     # JSON API（供脚本 / 自动化实测使用）
     # ------------------------------------------------------------------
@@ -213,6 +273,25 @@ def create_app(db_path: str | Path | None = None) -> Flask:
         reset_to_seed(get_db())
         return jsonify(ok=True)
 
+    @app.post("/api/clock/advance")
+    def api_clock_advance():
+        body = request.get_json(silent=True) or {}
+        return _api_call(advance_clock, body.get("seconds"))
+
+    @app.post("/api/clock/set")
+    def api_clock_set():
+        body = request.get_json(silent=True) or {}
+        return _api_call(set_clock, body.get("now"))
+
+    @app.post("/api/pods/<pod_uid>/exit")
+    def api_pod_exit(pod_uid: str):
+        return _api_call(exit_container, pod_uid)
+
+    @app.post("/api/pods/<pod_uid>/probe")
+    def api_pod_probe(pod_uid: str):
+        body = request.get_json(silent=True) or {}
+        return _api_call(report_probe_success, pod_uid, body.get("startup_id"))
+
     @app.errorhandler(404)
     def not_found(err):  # noqa: ANN001
         if request.path.startswith("/api/"):
@@ -225,6 +304,17 @@ def create_app(db_path: str | Path | None = None) -> Flask:
         return {"pending": "待执行", "executed": "已执行", "returned": "已退回"}.get(status, status)
 
     return app
+
+
+def _flash_clock_result(result: dict) -> None:
+    restarted = result.get("restarted") or []
+    text = f"演练时钟现为 {result['now']:g}s。"
+    if restarted:
+        names = "、".join(f"{r['pod_name']}（第 {r['startup_id']} 次启动）" for r in restarted)
+        text += f" 已到期重启：{names}；就绪探针成功前不接流量。"
+    else:
+        text += " 没有到期的重启。"
+    _flash(text, "ok")
 
 
 def _flash(message: str, category: str) -> None:

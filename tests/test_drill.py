@@ -1,4 +1,4 @@
-"""端到端 / 用例层测试：样例、成功交接、标签冲突、交接后旧计划退回。"""
+"""端到端 / 用例层测试：样例、成功交接、标签冲突、交接后旧计划退回、容器重启退避。"""
 
 from __future__ import annotations
 
@@ -358,3 +358,202 @@ def test_reset_restores_seed(client):
     assert state["plans"] == []
     assert rs_by_id(state, RS_OLD)["desired"] == 4
     assert pod_by_uid(state, UID_V1_READY_1)["rs_id"] == RS_OLD
+
+
+# ---------------------------------------------------------------------------
+# 容器退出 / 指数退避 / 重启 / 就绪探针
+# ---------------------------------------------------------------------------
+
+def exit_pod(client, uid):
+    resp = client.post(f"/api/pods/{uid}/exit")
+    assert resp.status_code == 200, resp.get_json()
+    return resp.get_json()["result"]
+
+
+def advance(client, seconds):
+    resp = client.post("/api/clock/advance", json={"seconds": seconds})
+    assert resp.status_code == 200, resp.get_json()
+    return resp.get_json()["result"]
+
+
+def probe(client, uid, startup_id):
+    return client.post(f"/api/pods/{uid}/probe", json={"startup_id": startup_id})
+
+
+def test_exit_removes_endpoint_immediately_and_restart_keeps_uid(client):
+    before = get_state(client)
+    assert UID_V1_READY_1 in before["services"][0]["endpoint_uids"]
+
+    result = exit_pod(client, UID_V1_READY_1)
+    assert result["wait_seconds"] == 10
+    assert result["restart_at"] == 10.0
+
+    state = get_state(client)
+    pod = pod_by_uid(state, UID_V1_READY_1)
+    assert pod["phase"] == "exited" and pod["ready"] is False
+    assert pod["uid"] == UID_V1_READY_1
+    # 退出瞬间就摘下 Service 就绪名单
+    assert UID_V1_READY_1 not in state["services"][0]["endpoint_uids"]
+    assert pod["restart_at"] == 10.0
+
+    # 未到点不重启
+    advance(client, 9)
+    assert pod_by_uid(get_state(client), UID_V1_READY_1)["phase"] == "exited"
+
+    advance(client, 1)
+    pod = pod_by_uid(get_state(client), UID_V1_READY_1)
+    assert pod["phase"] == "running"
+    assert pod["uid"] == UID_V1_READY_1          # 重启保留 UID
+    assert pod["startup_id"] == 2
+    assert pod["ready"] is False                  # 探针未成功前不加回
+    assert UID_V1_READY_1 not in get_state(client)["services"][0]["endpoint_uids"]
+
+    assert probe(client, UID_V1_READY_1, 2).status_code == 200
+    state = get_state(client)
+    pod = pod_by_uid(state, UID_V1_READY_1)
+    assert pod["ready"] is True
+    assert UID_V1_READY_1 in state["services"][0]["endpoint_uids"]
+
+
+def test_backoff_doubles_caps_at_300_and_resets_after_10_minutes():
+    from app.domain import backoff_wait_seconds, exit_backoff_decision
+
+    assert [backoff_wait_seconds(n) for n in range(8)] == [10, 20, 40, 80, 160, 300, 300, 300]
+
+    # 连续退出的等待依次翻倍，到 300 封顶
+    fail_count = 0
+    waits = []
+    for _ in range(7):
+        decision = exit_backoff_decision(now=100, started_at=0, fail_count=fail_count)
+        assert not decision["reset"]
+        waits.append(decision["wait_seconds"])
+        fail_count = decision["next_fail_count"]
+    assert waits == [10, 20, 40, 80, 160, 300, 300]
+
+    # 连续运行满 10 分钟后再退出：重新从 10s 起算，计数重置
+    stable = exit_backoff_decision(now=600, started_at=0, fail_count=6)
+    assert stable["reset"] is True
+    assert stable["wait_seconds"] == 10
+    assert stable["next_fail_count"] == 1
+
+
+def test_clock_overshoot_counts_runtime_from_scheduled_restart_time(client):
+    exit_pod(client, UID_V1_READY_1)  # 0s 退出，计划 10s 重启
+
+    # 一次推进 100s，跨过重启时刻
+    advance(client, 100)
+    state = get_state(client)
+    pod = pod_by_uid(state, UID_V1_READY_1)
+    assert pod["phase"] == "running"
+    # 运行时长从“原定重启时刻”10s 算起，而不是从 100s 算起
+    assert pod["started_at"] == 10.0
+    assert pod["running_seconds"] == 90.0
+    assert pod["ready"] is False
+
+    # 启动时刻仍是原定重启时刻：下一次退出若已稳定运行满 10 分钟才重置。
+    # 这里从 10s 起算，在 100s 时仅运行 90s，所以第二次退出仍按连续退出翻倍。
+    result = exit_pod(client, UID_V1_READY_1)
+    assert result["reset"] is False
+    assert result["wait_seconds"] == 20
+
+
+def test_multi_period_overshoot_uses_original_restart_time(client):
+    exit_pod(client, UID_V1_READY_1)
+    advance(client, 10)  # 第一次重启：started_at=10
+    assert probe(client, UID_V1_READY_1, 2).status_code == 200
+
+    # 从 10s 一直跑到 620s（稳定运行 610s ≥ 600s），中途 610s 时不会自动退出；
+    # 这里直接推进到 620s 再退出，退避应重置为 10s。
+    advance(client, 610)
+    assert clock_now(client) == 620.0
+    result = exit_pod(client, UID_V1_READY_1)
+    assert result["reset"] is True
+    assert result["wait_seconds"] == 10
+    assert result["restart_at"] == 630.0
+
+
+def clock_now(client):
+    return get_state(client)["clock"]["now"]
+
+
+def test_late_probe_from_old_startup_is_returned_and_current_state_kept(client):
+    exit_pod(client, UID_V1_READY_1)
+    advance(client, 10)  # 第 2 次启动，ready=0
+    startup2 = pod_by_uid(get_state(client), UID_V1_READY_1)["startup_id"]
+    assert startup2 == 2
+
+    # 再退出一次并在 20s 后重启为第 3 次启动
+    exit_pod(client, UID_V1_READY_1)
+    advance(client, 20)
+    pod = pod_by_uid(get_state(client), UID_V1_READY_1)
+    assert pod["startup_id"] == 3 and pod["ready"] is False
+
+    # 迟到的第 2 次启动探针：必须退回，且不改当前就绪状态
+    resp = probe(client, UID_V1_READY_1, 2)
+    assert resp.status_code == 409
+    error = resp.get_json()["error"]
+    assert error["code"] == "stale_probe"
+    assert error["current_startup_id"] == 3
+    state = get_state(client)
+    assert pod_by_uid(state, UID_V1_READY_1)["ready"] is False
+    assert UID_V1_READY_1 not in state["services"][0]["endpoint_uids"]
+
+    # 当前启动的探针成功 → 加回
+    assert probe(client, UID_V1_READY_1, 3).status_code == 200
+    state = get_state(client)
+    assert UID_V1_READY_1 in state["services"][0]["endpoint_uids"]
+
+    # 已经就绪时，旧启动探针仍然退回，当前 ready 保持
+    assert probe(client, UID_V1_READY_1, 2).status_code == 409
+    assert pod_by_uid(get_state(client), UID_V1_READY_1)["ready"] is True
+
+
+def test_scale_down_deleted_pod_is_not_resurrected_by_scheduled_restart(client):
+    # 让 web-v1 缩容到 2：删除名单优先未就绪 UID3 —— 先让它处于已退出状态更有代表性。
+    assert client.post(f"/api/rs/{RS_OLD}/desired", json={"desired": 2}).status_code == 200
+    # UID3 本来未就绪；先手动让它退出并排定重启
+    exit_pod(client, UID_V1_NOTREADY_3)
+    assert pod_by_uid(get_state(client), UID_V1_NOTREADY_3)["phase"] == "exited"
+
+    plan = client.post("/api/plans", json={"rs_id": RS_OLD}).get_json()["result"]
+    assert UID_V1_NOTREADY_3 in plan["delete_uids"]
+    assert client.post(f"/api/plans/{plan['plan_id']}/execute").status_code == 200
+
+    state = get_state(client)
+    assert all(p["uid"] != UID_V1_NOTREADY_3 for p in state["pods"])
+
+    # 推进时钟越过它原来的重启时刻：不能把它加回来
+    advance(client, 30)
+    state = get_state(client)
+    assert all(p["uid"] != UID_V1_NOTREADY_3 for p in state["pods"])
+    assert len(state["pods"]) == 4
+
+
+def test_double_exit_is_rejected_with_409_not_500(client):
+    exit_pod(client, UID_V1_READY_1)
+    resp = client.post(f"/api/pods/{UID_V1_READY_1}/exit")
+    assert resp.status_code == 409
+    error = resp.get_json()["error"]
+    assert error["code"] == "pod_already_exited"
+    assert "10s" in error["message"]
+
+    # 未到重启时刻再次上报探针也不能把它加回名单
+    resp = probe(client, UID_V1_READY_1, 1)
+    assert resp.status_code == 409
+    assert resp.get_json()["error"]["code"] == "pod_not_running"
+    assert pod_by_uid(get_state(client), UID_V1_READY_1)["ready"] is False
+
+
+def test_exited_pod_cannot_be_handed_over_and_page_shows_next_restart(client):
+    exit_pod(client, UID_V1_READY_1)
+    resp = client.post("/api/handover", json={
+        "pod_uid": UID_V1_READY_1, "target_rs_id": RS_NEW,
+    })
+    assert resp.status_code == 409
+    assert resp.get_json()["error"]["code"] == "pod_not_ready"
+
+    html = client.get("/").get_data(as_text=True)
+    # 页面显示下次重启时刻（10s）和生命周期操作入口
+    assert "下次重启" in html
+    assert "上报探针成功" in html
+    assert "Pod 生命周期演练" in html

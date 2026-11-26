@@ -12,6 +12,51 @@ from typing import Any, Mapping, Sequence
 Labels = dict[str, str]
 Selector = dict[str, str]
 
+# --- 容器退出 / 重启退避规则（纯逻辑，便于单测） ---------------------------
+
+BACKOFF_BASE_SECONDS = 10
+BACKOFF_MAX_SECONDS = 300
+STABLE_RUN_SECONDS = 600  # 连续运行满 10 分钟，下一次退出重新从 10 秒起算
+
+
+def backoff_wait_seconds(fail_count: int) -> int:
+    """第 N 次连续退出后的等待时长：10s、20s、40s……上限 300s。
+
+    ``fail_count`` 是本次退出之前已经连续退出的次数（0 表示首次退出）。
+    """
+    exponent = max(0, int(fail_count))
+    # 先封顶指数，避免超大 fail_count 造成无意义的巨大整数运算。
+    return min(BACKOFF_BASE_SECONDS * (2 ** min(exponent, 16)), BACKOFF_MAX_SECONDS)
+
+
+def exit_backoff_decision(
+    *, now: float, started_at: float | None, fail_count: int
+) -> dict[str, Any]:
+    """计算一次容器退出后的退避决策。
+
+    返回 ``wait_seconds``（本次要等多久）、``next_fail_count``（写入库的连续退出次数）、
+    ``running_seconds``（本次启动已运行时长）与 ``reset``（是否因稳定运行而重置）。
+    """
+    running_seconds = (
+        max(0.0, float(now) - float(started_at)) if started_at is not None else 0.0
+    )
+    reset = running_seconds >= STABLE_RUN_SECONDS
+    effective_fail_count = 0 if reset else max(0, int(fail_count))
+    return {
+        "wait_seconds": backoff_wait_seconds(effective_fail_count),
+        "next_fail_count": effective_fail_count + 1,
+        "running_seconds": running_seconds,
+        "reset": reset,
+    }
+
+
+def restart_started_at(restart_at: float) -> float:
+    """时钟一次跨过重启时刻时，本次启动的运行时长从“原定重启时刻”算起。
+
+    因此新启动的 ``started_at`` 就是计划中的 ``restart_at``，而不是推进后的当前时刻。
+    """
+    return float(restart_at)
+
 
 class HandoverImpossible(Exception):
     """标签层面无法完成“保 Service、只命中新 RS”的交接。"""

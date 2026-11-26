@@ -37,6 +37,7 @@
           <span class="pod-name">{{ p.name }}</span>
           <code class="uid" title="{{ p.uid }}">{{ p.short_uid }}</code>
           <span class="owner-tag">归属 {{ p.owner_name }}</span>
+          <span class="badge badge-startup">第 {{ p.startup_id }} 次启动</span>
           {{ label_chips(p.labels) }}
         </li>
         {% endfor %}
@@ -65,10 +66,136 @@
   </div>
 </section>
 
-<!-- ============ 2. Pod 交接 ============ -->
+<!-- ============ 2. 容器退出 / 退避重启 / 就绪探针 ============ -->
+<section class="panel" id="pod-lifecycle">
+  <div class="panel-head">
+    <h2>② Pod 生命周期演练：容器退出 → 退避重启 → 就绪探针</h2>
+    <span class="hint">退出即摘出 Service；重启保留 UID，等本次启动的探针成功才加回</span>
+  </div>
+
+  <div class="clock-bar">
+    <div class="clock-now">
+      <span class="clock-label">演练时钟</span>
+      <span class="clock-value">{{ '%.0f'|format(s.clock.now) }}s</span>
+      <span class="hint">（相对秒数，从 0 开始）</span>
+    </div>
+    <form method="post" action="{{ url_for('web_clock_advance') }}" class="clock-form">
+      <label>推进
+        <input type="number" name="seconds" step="0.001" min="0" value="30" required>
+        秒
+      </label>
+      <button class="btn btn-small btn-primary" type="submit">⏩ 推进时钟</button>
+    </form>
+    <form method="post" action="{{ url_for('web_clock_set') }}" class="clock-form">
+      <label>设为
+        <input type="number" name="now" step="0.001" min="0" value="{{ '%.0f'|format(s.clock.now) }}" required>
+        秒
+      </label>
+      <button class="btn btn-small" type="submit">设置时钟</button>
+    </form>
+  </div>
+  <p class="hint lifecycle-rule">
+    退避规则：首次退出等 10s，之后每次翻倍（10 → 20 → 40 → …），最多 300s；
+    连续运行满 10 分钟后再次退出，重新从 10s 起算。
+    若时钟一次跨过重启时刻，本次运行时长从<strong>原定重启时刻</strong>算起。
+  </p>
+
+  <div class="table-wrap">
+    <table class="grid-table lifecycle-table">
+      <thead>
+        <tr>
+          <th>Pod</th>
+          <th>UID（重启不变）</th>
+          <th>归属</th>
+          <th>容器</th>
+          <th>本次启动</th>
+          <th>就绪（探针）</th>
+          <th>Service</th>
+          <th>下次重启</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in s.pods %}
+        <tr class="{{ 'row-disabled' if not p.is_running else '' }}">
+          <td class="pod-name">{{ p.name }}</td>
+          <td><code class="uid" title="{{ p.uid }}">{{ p.short_uid }}</code></td>
+          <td><span class="owner-tag">{{ p.owner_name }}</span></td>
+          <td>
+            {% if p.is_running %}
+              <span class="badge badge-ready">运行中</span>
+            {% else %}
+              <span class="badge badge-notready">已退出</span>
+            {% endif %}
+          </td>
+          <td>
+            <span class="badge badge-startup">#{{ p.startup_id }}</span>
+            {% if p.is_running and p.running_seconds is not none %}
+              <span class="tiny muted">已运行 {{ '%.0f'|format(p.running_seconds) }}s</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if p.in_service %}<span class="badge badge-ready">Ready</span>
+            {% elif p.is_running %}<span class="badge badge-warn">探针未成功</span>
+            {% else %}<span class="badge badge-notready">退出即摘除</span>{% endif %}
+          </td>
+          <td>
+            {% if p.in_service %}
+              <span class="badge badge-svc">接流量</span>
+            {% elif p.phase == 'exited' %}
+              <span class="badge badge-notready">不接流量</span>
+            {% else %}
+              <span class="badge badge-warn">不接流量</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if p.phase == 'exited' and p.restart_at is not none %}
+              <strong>{{ '%.0f'|format(p.restart_at) }}s</strong>
+              <span class="tiny muted">（还等 {{ '%.0f'|format(p.waiting_seconds or 0) }}s）</span>
+            {% elif p.phase == 'exited' %}
+              <span class="muted">等待重启</span>
+            {% elif p.is_running %}
+              <span class="tiny muted">下次退出将等 {{ p.next_exit_wait_seconds }}s</span>
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+          </td>
+          <td class="lifecycle-actions">
+            {% if p.is_running %}
+            <form method="post" action="{{ url_for('web_pod_exit', pod_uid=p.uid) }}">
+              <button class="btn btn-small btn-warn" type="submit"
+                      onclick="return confirm('模拟 {{ p.name }} 的容器退出？将立即移出 Service 就绪名单。');">
+                容器退出
+              </button>
+            </form>
+            {% else %}
+            <span class="tiny muted">等重启</span>
+            {% endif %}
+            {% if p.is_running %}
+            <form method="post" action="{{ url_for('web_pod_probe', pod_uid=p.uid) }}">
+              <input type="hidden" name="startup_id" value="{{ p.startup_id }}">
+              <button class="btn btn-small" type="submit"
+                      {% if p.in_service %}title="Pod 已在就绪名单"{% endif %}>
+                上报探针成功
+              </button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="hint">
+    “上报探针成功”按钮提交的是页面所示那次启动的 <code>startup_id</code>。
+    若期间 Pod 又重启过，旧启动的结果会被退回（<code>409 stale_probe</code>），当前就绪状态照旧。
+  </p>
+</section>
+
+<!-- ============ 3. Pod 交接 ============ -->
 <section class="panel" id="handover-panel">
   <div class="panel-head">
-    <h2>② 选择一个就绪 Pod 交接给新 ReplicaSet</h2>
+    <h2>③ 选择一个就绪 Pod 交接给新 ReplicaSet</h2>
     <span class="hint">同一事务内：改标签/归属 · 旧组 desired−1 · 新组 desired+1；办不到则全部保留</span>
   </div>
 
@@ -89,17 +216,17 @@
         </thead>
         <tbody>
           {% for p in s.pods %}
-          <tr class="{{ 'row-disabled' if not p.ready else '' }}">
+          <tr class="{{ 'row-disabled' if not p.in_service else '' }}">
             <td class="col-pick">
               <input type="radio" name="pod_uid" value="{{ p.uid }}"
-                     {% if not p.ready %}disabled title="未就绪，不能交接"{% endif %}
+                     {% if not p.in_service %}disabled title="未就绪或已退出，不能交接"{% endif %}
                      required aria-label="选择 {{ p.name }}">
             </td>
             <td class="pod-name">{{ p.name }}</td>
             <td><code class="uid" title="{{ p.uid }}">{{ p.uid }}</code></td>
             <td>
-              {% if p.ready %}<span class="badge badge-ready">Ready</span>
-              {% else %}<span class="badge badge-notready">NotReady</span>{% endif %}
+              {% if p.in_service %}<span class="badge badge-ready">Ready</span>
+              {% else %}<span class="badge badge-notready">{{ p.phase_cn }}</span>{% endif %}
             </td>
             <td>{{ label_chips(p.labels) }}</td>
             <td><span class="owner-tag owner-strong">{{ p.owner_name }}</span></td>
@@ -109,7 +236,7 @@
               {% else %}<span class="muted">无</span>{% endfor %}
             </td>
             <td>
-              {% if s.services and s.services[0].id in p.matched_service_ids and p.ready %}
+              {% if s.services and s.services[0].id in p.matched_service_ids and p.in_service %}
                 <span class="badge badge-svc">在就绪名单</span>
               {% elif s.services and s.services[0].id in p.matched_service_ids %}
                 <span class="badge badge-warn">命中但未就绪</span>
@@ -146,7 +273,7 @@
 <!-- ============ 3. ReplicaSet 归属与计划 ============ -->
 <section class="panel" id="plans">
   <div class="panel-head">
-    <h2>③ ReplicaSet：现有归属、期望数与副本增删计划</h2>
+    <h2>④ ReplicaSet：现有归属、期望数与副本增删计划</h2>
     <span class="hint">计划只记录“期望数 + 归属 UID 集合”依据，可稍后执行；交接使依据变化后，旧计划执行时会被退回</span>
   </div>
 
@@ -179,7 +306,7 @@
       <ul class="owned-list">
         {% for p in s.pods if p.rs_id == rs.id %}
         <li>
-          <span class="dot {{ 'dot-ready' if p.ready else 'dot-notready' }}"></span>
+          <span class="dot {{ 'dot-ready' if p.in_service else 'dot-notready' }}"></span>
           <span class="pod-name">{{ p.name }}</span>
           <code class="uid" title="{{ p.uid }}">{{ p.short_uid }}</code>
           {{ label_chips(p.labels) }}
@@ -257,7 +384,7 @@
 <!-- ============ 4. 标签冲突演练 ============ -->
 <section class="panel">
   <div class="panel-head">
-    <h2>④ “办不到”演练：构造标签冲突</h2>
+    <h2>⑤ “办不到”演练：构造标签冲突</h2>
     <span class="hint">构造后到 ② 选择就绪 Pod 并把目标选为冲突组，观察拒绝原因与状态不变</span>
   </div>
   <div class="drill-actions">
@@ -275,7 +402,7 @@
 <!-- ============ 5. 交接记录 + 审计 ============ -->
 <section class="panel grid-two">
   <div>
-    <div class="panel-head"><h2>⑤ 交接记录</h2></div>
+    <div class="panel-head"><h2>⑥ 交接记录</h2></div>
     {% if s.handovers %}
     <ul class="timeline">
       {% for h in s.handovers %}

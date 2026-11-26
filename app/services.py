@@ -6,6 +6,7 @@ Web 路由和 JSON API 都调用这里的函数，保证两条入口行为一致
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import uuid
 from typing import Any
@@ -16,12 +17,16 @@ from .db import (
 )
 from .domain import (
     HandoverImpossible,
+    backoff_wait_seconds,
     choose_delete_uids,
+    exit_backoff_decision,
     matches,
     plan_handover_labels,
     plan_is_stale,
+    restart_started_at,
     selector_text,
     short_uid,
+    STABLE_RUN_SECONDS,
 )
 
 
@@ -50,6 +55,11 @@ def _pod_dict(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
     data["labels"] = json.loads(data.pop("labels_json"))
     data["ready"] = bool(data["ready"])
+    data["startup_id"] = int(data.get("startup_id") or 1)
+    data["fail_count"] = int(data.get("fail_count") or 0)
+    for key in ("started_at", "exited_at", "restart_at"):
+        value = data.get(key)
+        data[key] = float(value) if value is not None else None
     return data
 
 
@@ -67,6 +77,47 @@ def _audit(db: sqlite3.Connection, ok: bool, kind: str, message: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 演练时钟
+# ---------------------------------------------------------------------------
+
+def clock_now(db: sqlite3.Connection) -> float:
+    row = db.execute("SELECT now FROM drill_clock WHERE id = 1").fetchone()
+    if row is None:
+        raise UseCaseError("clock_missing", "演练时钟未初始化，请重置样例。", 500)
+    return float(row["now"])
+
+
+def set_clock(db: sqlite3.Connection, value: Any) -> dict[str, Any]:
+    """把演练时钟设置到某个绝对时刻，并落地已经到期的重启。"""
+    try:
+        now = float(value)
+    except (TypeError, ValueError):
+        raise UseCaseError("bad_clock", "演练时钟必须是数字（秒，可为小数）。", 400)
+    if not math.isfinite(now):
+        raise UseCaseError("bad_clock", "演练时钟必须是有限数字。", 400)
+    if now < 0:
+        raise UseCaseError("bad_clock", "演练时钟不能为负。", 400)
+    with db:
+        db.execute("UPDATE drill_clock SET now = ? WHERE id = 1", (now,))
+        _audit(db, True, "clock_set", f"演练时钟推进/设置为 {now:g}s")
+    restarted = apply_due_restarts(db)
+    return {"now": clock_now(db), "restarted": restarted}
+
+
+def advance_clock(db: sqlite3.Connection, seconds: Any) -> dict[str, Any]:
+    """把演练时钟向前推进若干秒；一次跨过重启时刻时按原定时刻起算运行时长。"""
+    try:
+        delta = float(seconds)
+    except (TypeError, ValueError):
+        raise UseCaseError("bad_advance", "推进秒数必须是数字。", 400)
+    if not math.isfinite(delta):
+        raise UseCaseError("bad_advance", "推进秒数必须是有限数字。", 400)
+    if delta < 0:
+        raise UseCaseError("bad_advance", "只能向前推进时钟。", 400)
+    return set_clock(db, clock_now(db) + delta)
+
+
+# ---------------------------------------------------------------------------
 # 快照（首页 + /api/state 共用）
 # ---------------------------------------------------------------------------
 
@@ -75,6 +126,7 @@ def build_snapshot(db: sqlite3.Connection) -> dict[str, Any]:
     rs_list = [_rs_dict(r) for r in rs_rows]
     rs_by_id = {r["id"]: r for r in rs_list}
 
+    now = clock_now(db)
     pod_rows = db.execute("SELECT p.*, p.rowid AS seq FROM pods p ORDER BY p.rowid").fetchall()
     pods = [_pod_dict(p) for p in pod_rows]
 
@@ -94,6 +146,29 @@ def build_snapshot(db: sqlite3.Connection) -> dict[str, Any]:
         ]
         pod["short_uid"] = short_uid(pod["uid"], 13)
 
+        # 容器生命周期派生字段
+        pod["phase_cn"] = {"running": "运行中", "exited": "已退出"}.get(pod["phase"], pod["phase"])
+        pod["is_running"] = pod["phase"] == "running"
+        pod["in_service"] = pod["is_running"] and pod["ready"]
+        pod["waiting_seconds"] = (
+            max(0.0, pod["restart_at"] - now)
+            if pod["phase"] == "exited" and pod["restart_at"] is not None
+            else None
+        )
+        pod["running_seconds"] = (
+            max(0.0, now - pod["started_at"])
+            if pod["is_running"] and pod["started_at"] is not None
+            else None
+        )
+        # 下一次退出时的等待秒数预览（稳定运行满 10 分钟会重新从 10s 起算）
+        preview_reset = (
+            pod["running_seconds"] is not None
+            and pod["running_seconds"] >= STABLE_RUN_SECONDS
+        )
+        pod["next_exit_wait_seconds"] = backoff_wait_seconds(
+            0 if preview_reset else pod["fail_count"]
+        )
+
     owned_uids: dict[str, list[str]] = {rs["id"]: [] for rs in rs_list}
     owned_pods: dict[str, list[dict]] = {rs["id"]: [] for rs in rs_list}
     for pod in pods:
@@ -103,16 +178,18 @@ def build_snapshot(db: sqlite3.Connection) -> dict[str, Any]:
     for rs in rs_list:
         owned = owned_pods.get(rs["id"], [])
         rs["owned_count"] = len(owned)
-        rs["ready_count"] = sum(1 for p in owned if p["ready"])
+        rs["ready_count"] = sum(1 for p in owned if p["in_service"])
         rs["owned_uids"] = owned_uids.get(rs["id"], [])
         rs["selector_text"] = selector_text(rs["selector"])
 
     for svc in services:
-        eps = [p for p in pods if p["ready"] and matches(p["labels"], svc["selector"])]
+        # 只有“本次启动就绪（探针成功）且在运行”的 Pod 才在就绪名单里；
+        # 容器一退出就立即摘下，不等重启。
+        eps = [p for p in pods if p["in_service"] and matches(p["labels"], svc["selector"])]
         matching_all = [p for p in pods if matches(p["labels"], svc["selector"])]
         svc["endpoints"] = eps
         svc["endpoint_uids"] = [p["uid"] for p in eps]
-        svc["not_ready_matching"] = [p for p in matching_all if not p["ready"]]
+        svc["not_ready_matching"] = [p for p in matching_all if p not in eps]
         svc["selector_text"] = selector_text(svc["selector"])
 
     # 计划 + 实时过期判定
@@ -157,6 +234,7 @@ def build_snapshot(db: sqlite3.Connection) -> dict[str, Any]:
     audit = [dict(r) for r in audit_rows]
 
     return {
+        "clock": {"now": now},
         "replicasets": rs_list,
         "pods": pods,
         "services": services,
@@ -165,7 +243,9 @@ def build_snapshot(db: sqlite3.Connection) -> dict[str, Any]:
         "audit": audit,
         "counts": {
             "pods": len(pods),
-            "ready": sum(1 for p in pods if p["ready"]),
+            "ready": sum(1 for p in pods if p["in_service"]),
+            "running": sum(1 for p in pods if p["is_running"]),
+            "exited": sum(1 for p in pods if p["phase"] == "exited"),
             "service_endpoints": sum(len(s["endpoints"]) for s in services),
         },
     }
@@ -193,13 +273,17 @@ def handover(db: sqlite3.Connection, pod_uid: str, target_rs_id: str) -> dict[st
     ).fetchone()
     source = _rs_dict(source_row)
 
-    # 规则：只能选就绪 Pod 交接（未就绪 Pod 不在 Service 名单上，也不符合演练前提）。
-    if not pod["ready"]:
+    # 规则：只能选就绪 Pod 交接（未就绪/已退出的 Pod 不在 Service 名单上）。
+    if not pod["ready"] or pod["phase"] != "running":
+        if pod["phase"] != "running":
+            reason = "容器已退出，尚未重启并完成就绪探针"
+        else:
+            reason = "当前未就绪"
         message = (
-            f"Pod {pod['name']} 当前未就绪，不能作为“正在接流量的 Pod”交接。"
+            f"Pod {pod['name']} {reason}，不能作为“正在接流量的 Pod”交接。"
             "UID、标签、归属和期望副本数均未改动。"
         )
-        _audit(db, False, "handover_denied", f"拒绝交接 {pod['name']}：Pod 未就绪")
+        _audit(db, False, "handover_denied", f"拒绝交接 {pod['name']}：{reason}")
         db.commit()
         raise UseCaseError("pod_not_ready", message, 409)
 
@@ -426,13 +510,15 @@ def execute_plan(db: sqlite3.Connection, plan_id: int) -> dict[str, Any]:
 
     with db:
         # 扩容：按 RS 选择器生成最小标签集的新 Pod（演练中直接置为就绪）。
+        now = clock_now(db)
         for _ in range(add_count):
             uid = str(uuid.uuid4())
             name = f"{rs['name']}-{uuid.uuid4().hex[:5]}"
             db.execute(
-                "INSERT INTO pods(uid, name, labels_json, ready, rs_id)"
-                " VALUES (?,?,?,1,?)",
-                (uid, name, json.dumps(rs["selector"], ensure_ascii=False), rs["id"]),
+                "INSERT INTO pods(uid, name, labels_json, ready, rs_id,"
+                " phase, startup_id, fail_count, started_at)"
+                " VALUES (?,?,?,1,?,'running',1,0,?)",
+                (uid, name, json.dumps(rs["selector"], ensure_ascii=False), rs["id"], now),
             )
             created_names.append(name)
 
@@ -474,6 +560,195 @@ def discard_plan(db: sqlite3.Connection, plan_id: int) -> None:
     with db:
         db.execute("DELETE FROM plans WHERE id = ? AND status = 'pending'", (plan_id,))
         _audit(db, True, "plan_discarded", f"待执行计划 #{plan_id} 已丢弃")
+
+
+# ---------------------------------------------------------------------------
+# 容器退出 / 重启 / 就绪探针
+# ---------------------------------------------------------------------------
+
+def _pod_row(db: sqlite3.Connection, pod_uid: str) -> sqlite3.Row:
+    row = db.execute("SELECT p.*, p.rowid AS seq FROM pods p WHERE uid = ?", (pod_uid,)).fetchone()
+    if row is None:
+        raise UseCaseError("pod_not_found", f"找不到 Pod：{pod_uid}", 404)
+    return row
+
+
+def exit_container(db: sqlite3.Connection, pod_uid: str) -> dict[str, Any]:
+    """模拟容器退出：立即摘出 Service，并按指数退避排定重启时刻。"""
+    now = clock_now(db)
+    pod = _pod_dict(_pod_row(db, pod_uid))
+    if pod["phase"] == "exited":
+        remaining = (
+            max(0.0, pod["restart_at"] - now) if pod["restart_at"] is not None else 0.0
+        )
+        raise UseCaseError(
+            "pod_already_exited",
+            f"Pod {pod['name']} 的容器已经退出，正在等待 {remaining:.0f}s 后重启"
+            + (
+                f"（计划重启时刻 {pod['restart_at']:g}s）。"
+                if pod["restart_at"] is not None
+                else "。"
+            ),
+            409,
+        )
+
+    decision = exit_backoff_decision(
+        now=now, started_at=pod["started_at"], fail_count=pod["fail_count"]
+    )
+    restart_at = now + decision["wait_seconds"]
+
+    with db:
+        # ready 在同一条 UPDATE 里清掉：退出瞬间就不再进就绪名单。
+        # UID 与 name 完全不改；重启时仍是同一个 Pod。
+        db.execute(
+            "UPDATE pods SET phase = 'exited', ready = 0, exited_at = ?, restart_at = ?,"
+            " fail_count = ? WHERE uid = ?",
+            (now, restart_at, decision["next_fail_count"], pod_uid),
+        )
+        detail = (
+            f"Pod {pod['name']}（UID {pod['uid']}）容器退出："
+            f"立即移出 Service 就绪名单；"
+        )
+        if decision["reset"]:
+            detail += (
+                f"此前已稳定运行 {decision['running_seconds']:.0f}s（≥{STABLE_RUN_SECONDS}s），"
+                "连续退出计数清零，等待重新从 10s 起算；"
+            )
+        else:
+            detail += (
+                f"连续退出第 {decision['next_fail_count']} 次，"
+                f"等待 {decision['wait_seconds']}s；"
+            )
+        detail += f"演练时钟 {now:g}s → 计划重启于 {restart_at:g}s。"
+        _audit(db, True, "container_exit", detail)
+
+    return {
+        "pod_uid": pod_uid,
+        "pod_name": pod["name"],
+        "exited_at": now,
+        "restart_at": restart_at,
+        "wait_seconds": decision["wait_seconds"],
+        "fail_count": decision["next_fail_count"],
+        "reset": decision["reset"],
+        "running_seconds": decision["running_seconds"],
+    }
+
+
+def apply_due_restarts(db: sqlite3.Connection) -> list[dict[str, Any]]:
+    """把时钟已经走到的重启排期落地。
+
+    重启的含义：同一个 Pod（UID 不变）进入新的启动，``ready`` 先置 0，
+    必须等本次启动的就绪探针成功才重新回到 Service 名单。
+    时钟一次跨过重启时刻时，``started_at`` 记为**原定重启时刻**而不是当前时刻。
+    只 UPDATE 已存在的行，因此缩容删掉的 Pod 不会被“加回来”。
+    """
+    now = clock_now(db)
+    rows = db.execute(
+        "SELECT * FROM pods WHERE phase = 'exited' AND restart_at IS NOT NULL"
+        " AND restart_at <= ? ORDER BY restart_at, rowid",
+        (now,),
+    ).fetchall()
+    restarted: list[dict[str, Any]] = []
+    if not rows:
+        return restarted
+
+    with db:
+        for row in rows:
+            pod = _pod_dict(row)
+            planned = float(pod["restart_at"])
+            new_startup = pod["startup_id"] + 1
+            cur = db.execute(
+                "UPDATE pods SET phase = 'running', ready = 0, startup_id = ?,"
+                " started_at = ?, exited_at = NULL, restart_at = NULL"
+                " WHERE uid = ? AND phase = 'exited'",
+                (new_startup, restart_started_at(planned), pod["uid"]),
+            )
+            if cur.rowcount != 1:
+                continue
+            restarted.append(
+                {
+                    "pod_uid": pod["uid"],
+                    "pod_name": pod["name"],
+                    "planned_restart_at": planned,
+                    "started_at": restart_started_at(planned),
+                    "startup_id": new_startup,
+                    "clock_overshoot": now - planned,
+                }
+            )
+            overshoot = now - planned
+            _audit(
+                db, True, "container_restart",
+                f"Pod {pod['name']}（UID {pod['uid']}，第 {new_startup} 次启动）已重启；"
+                f"原定重启 {planned:g}s，演练时钟 {now:g}s"
+                + (f"（一次跨过 {overshoot:g}s，运行时长从原定时刻算起）" if overshoot > 0 else "")
+                + "；就绪探针尚未成功，暂不接流量。",
+            )
+    return restarted
+
+
+def report_probe_success(
+    db: sqlite3.Connection, pod_uid: str, startup_id: Any = None
+) -> dict[str, Any]:
+    """为页面所示的那次启动上报就绪探针成功。
+
+    - 旧启动（``startup_id`` 小于当前启动）的探针结果必须退回；
+    - 退回时当前 ``ready`` 状态照旧，不会被旧结果改写；
+    - 只有运行中且本次启动的探针成功，Pod 才回到 Service 就绪名单。
+    """
+    pod = _pod_dict(_pod_row(db, pod_uid))
+    current_startup = pod["startup_id"]
+
+    if startup_id is None:
+        reported = current_startup
+    else:
+        try:
+            reported = int(startup_id)
+        except (TypeError, ValueError):
+            raise UseCaseError("bad_startup_id", "startup_id 必须是整数。", 400)
+
+    if reported != current_startup:
+        message = (
+            f"Pod {pod['name']} 的探针结果属于旧启动（startup_id={reported}，"
+            f"当前为 {current_startup}），已退回；当前就绪状态保持不变"
+            f"（ready={'是' if pod['ready'] else '否'}）。"
+        )
+        _audit(db, False, "probe_returned", message)
+        db.commit()
+        raise UseCaseError(
+            "stale_probe", message, 409,
+            {"current_startup_id": current_startup, "reported_startup_id": reported},
+        )
+
+    if pod["phase"] != "running":
+        message = (
+            f"Pod {pod['name']} 的容器当前已退出，不能为第 {current_startup} 次启动"
+            "上报就绪探针；请等重启完成后再试，就绪状态未改动。"
+        )
+        _audit(db, False, "probe_denied", message)
+        db.commit()
+        raise UseCaseError("pod_not_running", message, 409)
+
+    was_ready = pod["ready"]
+    with db:
+        db.execute("UPDATE pods SET ready = 1 WHERE uid = ?", (pod_uid,))
+        if was_ready:
+            message = f"Pod {pod['name']} 第 {current_startup} 次启动的就绪探针已成功（原本就绪），状态未变。"
+            kind = "probe_ok"
+        else:
+            message = (
+                f"Pod {pod['name']} 第 {current_startup} 次启动的就绪探针成功，"
+                "已重新加入 Service 就绪名单。"
+            )
+            kind = "probe_ok"
+        _audit(db, True, kind, message)
+
+    return {
+        "pod_uid": pod_uid,
+        "pod_name": pod["name"],
+        "startup_id": current_startup,
+        "was_ready": was_ready,
+        "ready": True,
+    }
 
 
 # ---------------------------------------------------------------------------

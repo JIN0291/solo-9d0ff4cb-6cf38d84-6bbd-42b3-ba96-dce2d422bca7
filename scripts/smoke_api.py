@@ -160,6 +160,79 @@ def main() -> int:
           len(st["pods"]) == 6
           and next(r for r in st["replicasets"] if r["id"] == RS_OLD)["owned_count"] == 3)
 
+    line("7. 容器退出 / 跨时刻推进 / 迟到探针（先重置）")
+    call("POST", "/api/reset")
+
+    status, body = call("POST", f"/api/pods/{UID1}/exit")
+    check("首次退出返回 200 且等待 10s",
+          status == 200 and body["result"]["wait_seconds"] == 10
+          and body["result"]["restart_at"] == 10.0, str(body))
+    _, body = call("GET", "/api/state")
+    st = body["state"]
+    check("退出瞬间已摘下 Service 就绪名单（4 → 3）",
+          UID1 not in st["services"][0]["endpoint_uids"]
+          and len(st["services"][0]["endpoint_uids"]) == 3)
+    exited = next(p for p in st["pods"] if p["uid"] == UID1)
+    check("退出后 phase=exited、ready=False、UID 不变",
+          exited["phase"] == "exited" and exited["ready"] is False
+          and exited["uid"] == UID1)
+    print(f"下次重启：{exited['restart_at']}s（还等 {exited['waiting_seconds']:.0f}s）")
+
+    status, body = call("POST", "/api/clock/advance", {"seconds": 100})
+    check("一次推进 100s 跨过 10s 重启时刻",
+          status == 200 and len(body["result"]["restarted"]) == 1, str(body))
+    _, body = call("GET", "/api/state")
+    st = body["state"]
+    pod = next(p for p in st["pods"] if p["uid"] == UID1)
+    check("重启保留 UID、startup_id=2、探针未成功前不加回",
+          pod["uid"] == UID1 and pod["startup_id"] == 2 and pod["ready"] is False
+          and UID1 not in st["services"][0]["endpoint_uids"])
+    check("跨时刻推进：运行时长从原定重启时刻 10s 算起（当前 100s → 90s）",
+          pod["started_at"] == 10.0 and pod["running_seconds"] == 90.0,
+          f"started_at={pod['started_at']} running={pod['running_seconds']}")
+
+    status, body = call("POST", f"/api/pods/{UID1}/exit")
+    check("第二次连续退出等待翻倍为 20s",
+          status == 200 and body["result"]["wait_seconds"] == 20, str(body))
+    status, body = call("POST", "/api/clock/advance", {"seconds": 20})
+    _, body = call("GET", "/api/state")
+    pod = next(p for p in body["state"]["pods"] if p["uid"] == UID1)
+    check("第二次重启为第 3 次启动", pod["startup_id"] == 3 and pod["phase"] == "running")
+
+    status, body = call("POST", f"/api/pods/{UID1}/probe", {"startup_id": 2})
+    print(f"迟到探针：HTTP {status} code={body.get('error', {}).get('code')}")
+    print("提示：" + body.get("error", {}).get("message", ""))
+    check("旧启动探针被退回 409 stale_probe",
+          status == 409 and body["error"]["code"] == "stale_probe")
+    _, body = call("GET", "/api/state")
+    st = body["state"]
+    pod = next(p for p in st["pods"] if p["uid"] == UID1)
+    check("退回后当前就绪状态照旧（仍不接流量）",
+          pod["ready"] is False and UID1 not in st["services"][0]["endpoint_uids"])
+
+    status, body = call("POST", f"/api/pods/{UID1}/probe", {"startup_id": 3})
+    _, body = call("GET", "/api/state")
+    st = body["state"]
+    check("当前启动探针成功后重新接流量",
+          status == 200 and UID1 in st["services"][0]["endpoint_uids"]
+          and len(st["services"][0]["endpoint_uids"]) == 4)
+
+    line("8. 缩容删除的 Pod 不会被排定的重启加回来")
+    call("POST", "/api/reset")
+    call("POST", f"/api/pods/{UID2}/exit")
+    call("POST", f"/api/rs/{RS_OLD}/desired", {"desired": 2})
+    status, body = call("POST", "/api/plans", {"rs_id": RS_OLD})
+    plan = body["result"]
+    check("缩容计划删除名单包含已退出的 UID2", UID2 in plan["delete_uids"], str(plan))
+    call("POST", f"/api/plans/{plan['plan_id']}/execute")
+    call("POST", "/api/clock/advance", {"seconds": 60})
+    _, body = call("GET", "/api/state")
+    st = body["state"]
+    check("越过原定重启时刻后 Pod 总数仍为 4，UID2 未复活",
+          len(st["pods"]) == 4 and all(p["uid"] != UID2 for p in st["pods"]))
+    _, body = call("GET", "/api/health")
+    check("结束前健康检查仍 200", body.get("ok") is True)
+
     line("结果")
     if failures:
         print(f"{len(failures)} 项失败：{failures}")

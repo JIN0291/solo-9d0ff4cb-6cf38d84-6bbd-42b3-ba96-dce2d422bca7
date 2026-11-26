@@ -96,6 +96,23 @@ code, .uid {
 .badge-status-pending { background: #e0e7ff; color: #3730a3; }
 .badge-status-executed { background: var(--green-soft); color: var(--green); }
 .badge-status-returned { background: var(--red-soft); color: var(--red); }
+.badge-startup { background: #ede9fe; color: #5b21b6; }
+
+/* 演练时钟 / 生命周期 */
+.clock-bar {
+  display: flex; align-items: center; gap: 20px; flex-wrap: wrap;
+  background: var(--panel); border: 1px solid var(--line);
+  border-radius: var(--radius); box-shadow: var(--shadow);
+  padding: 12px 16px; margin-bottom: 8px;
+}
+.clock-now { display: flex; align-items: baseline; gap: 8px; }
+.clock-label { font-weight: 600; }
+.clock-value { font-size: 22px; font-weight: 800; color: var(--blue); }
+.clock-form { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.clock-form input[type=number] { width: 110px; }
+.lifecycle-rule { margin: 0 0 12px; }
+.lifecycle-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.lifecycle-actions form { margin: 0; }
 
 .count-pill {
   display: inline-flex; align-items: center; justify-content: center;

@@ -20,14 +20,25 @@ CREATE TABLE IF NOT EXISTS replicasets (
 );
 
 CREATE TABLE IF NOT EXISTS pods (
-    uid         TEXT PRIMARY KEY,          -- 交接前后 UID 不变
+    uid         TEXT PRIMARY KEY,          -- 交接 / 重启前后 UID 不变
     name        TEXT NOT NULL UNIQUE,
     labels_json TEXT NOT NULL,
-    ready       INTEGER NOT NULL,          -- 就绪状态，交接时保留
+    ready       INTEGER NOT NULL,          -- 当前这次启动的就绪探针是否已成功
     rs_id       TEXT NOT NULL REFERENCES replicasets(id) ON DELETE RESTRICT,
-    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    -- 容器生命周期（时间均为“演练时钟”的 epoch 秒）
+    phase       TEXT NOT NULL DEFAULT 'running',  -- running | exited
+    startup_id  INTEGER NOT NULL DEFAULT 1,       -- 第几次启动，用于退回旧探针
+    fail_count  INTEGER NOT NULL DEFAULT 0,       -- 连续退出次数（用于指数退避）
+    started_at  REAL,                             -- 本次启动时刻
+    exited_at   REAL,                             -- 最近一次退出时刻
+    restart_at  REAL                              -- 已排定的重启时刻（exited 时非空）
 );
 
+CREATE TABLE IF NOT EXISTS drill_clock (
+    id  INTEGER PRIMARY KEY CHECK (id = 1),
+    now REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS services (
     id            TEXT PRIMARY KEY,
     name          TEXT NOT NULL UNIQUE,
@@ -79,6 +90,9 @@ RS_OLD = "rs-v1"
 RS_NEW = "rs-v2"
 SVC_SHOP = "svc-shop"
 
+# 演练时钟起点：epoch 秒 0，页面统一用相对秒数展示。
+CLOCK_EPOCH = 0.0
+
 UID_V1_READY_1 = "10000000-0000-4000-8000-000000000001"
 UID_V1_READY_2 = "10000000-0000-4000-8000-000000000002"
 UID_V1_NOTREADY_3 = "10000000-0000-4000-8000-000000000003"
@@ -100,7 +114,36 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
 
 def init_schema(db: sqlite3.Connection) -> None:
     db.executescript(SCHEMA)
+    _migrate_pod_lifecycle_columns(db)
     db.commit()
+
+
+_POD_LIFECYCLE_COLUMNS = {
+    "phase": "TEXT NOT NULL DEFAULT 'running'",
+    "startup_id": "INTEGER NOT NULL DEFAULT 1",
+    "fail_count": "INTEGER NOT NULL DEFAULT 0",
+    "started_at": "REAL",
+    "exited_at": "REAL",
+    "restart_at": "REAL",
+}
+
+
+def _migrate_pod_lifecycle_columns(db: sqlite3.Connection) -> None:
+    """老库升级：为已存在的 pods 表补上容器生命周期列。
+
+    命名卷里的 SQLite 可能来自旧版本；``CREATE TABLE IF NOT EXISTS`` 不会改已有表。
+    """
+    existing = {row["name"] for row in db.execute("PRAGMA table_info(pods)").fetchall()}
+    for name, ddl in _POD_LIFECYCLE_COLUMNS.items():
+        if name not in existing:
+            db.execute(f"ALTER TABLE pods ADD COLUMN {name} {ddl}")
+    if "started_at" not in existing:
+        db.execute("UPDATE pods SET started_at = ? WHERE started_at IS NULL", (CLOCK_EPOCH,))
+    # 时钟表若为空，补一行起点。
+    db.execute(
+        "INSERT OR IGNORE INTO drill_clock(id, now) VALUES (1, ?)",
+        (CLOCK_EPOCH,),
+    )
 
 
 def _seed_data(db: sqlite3.Connection) -> None:
@@ -147,10 +190,15 @@ def _seed_data(db: sqlite3.Connection) -> None:
          {"app": "shop", "release": "green", "zone": "a"}, 1, RS_NEW),
     ]
     db.executemany(
-        "INSERT INTO pods(name, uid, labels_json, ready, rs_id) VALUES (?,?,?,?,?)",
-        [(name, uid, json.dumps(labels, ensure_ascii=False), ready, rs_id)
+        "INSERT INTO pods(name, uid, labels_json, ready, rs_id,"
+        " phase, startup_id, fail_count, started_at)"
+        " VALUES (?,?,?,?,?,'running',1,0,?)",
+        [(name, uid, json.dumps(labels, ensure_ascii=False), ready, rs_id, CLOCK_EPOCH)
          for name, uid, labels, ready, rs_id in pods],
     )
+
+    # 演练时钟从 0 开始；页面上的“当前时刻”均以此为基准。
+    db.execute("INSERT OR REPLACE INTO drill_clock(id, now) VALUES (1, ?)", (CLOCK_EPOCH,))
 
     db.execute(
         "INSERT INTO services(id, name, selector_json, note) VALUES (?,?,?,?)",
@@ -187,6 +235,7 @@ def reset_to_seed(db: sqlite3.Connection) -> None:
         DROP TABLE IF EXISTS services;
         DROP TABLE IF EXISTS pods;
         DROP TABLE IF EXISTS replicasets;
+        DROP TABLE IF EXISTS drill_clock;
         """
     )
     init_schema(db)
